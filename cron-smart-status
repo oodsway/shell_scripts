@@ -44,12 +44,12 @@ get_summary () {
         rm -f "$smart_sum"
     fi
 
-    {
-    awk '/\/dev\/sd|\/dev\/nvme|Model|Serial|PASSED|Reallocated|Pending|Uncorrectable|Hour|Cycle|Temp|Wear|Unsafe|Available Spare:|Percentage Used|Data Units Written/ {print $0}
-    /LBAs/ {printf "%s%69.2f%s\n", "Total_LBAs_Written:",$10*512/1024/1024/1024/1024, " TiB"}
-    /Errors|Error Count:/ {printf "%s\n\n", $0}' "$LOG"
-    } >> "$smart_sum"
-
+	{ awk '/\/dev\/sd|\/dev\/nvme|Model|Serial|PASSED/ {print $0}
+      /Reallocated|Pending|Uncorrectable|Hour|Cycle|Temp/ {print $0}
+      /Wear|Unsafe|Available Spare:|Percentage Used|Data Units Written/ {print $0}
+      /LBAs/ {printf "%s%69.2f%s\n", "Total_LBAs_Written:",$10*512/1024/1024/1024/1024, " TiB"}
+      /Errors|Error Count:/ {printf "%s\n\n", $0}' "$LOG"
+	} >> "$smart_sum"
     
     # colorize keywords in summary report
     # Source: https://unix.stackexchange.com/questions/45924/
