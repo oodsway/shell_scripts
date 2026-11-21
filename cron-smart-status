@@ -6,16 +6,20 @@
 
 #--------------------------------------------------------------------------------------
 # Change Log
-# 2025-02-09: Includes NvMe drives; improved method to build drive_list
+# 2026-11-21: AI improved method to build drive_list! Built drive_list with lsblk 
+# (major 8, 259) to drop partition digits and handle NVMe/LUKS/USB drives cleanly; 
+# logged stderr instead of discarding to /dev/null; added Available Spare, 
+# Percentage Used, and Data Units Written to NVMe summary. Tested and found working
+# with external drives.
 #--------------------------------------------------------------------------------------
 
 # Definitions:
 
 LOG=/home/woods/SMART/$(date +%F_%H%M%S)_smart-status.txt
 divider="-------------------------------------------------------------------------------------------------"
-#drive_list=(/dev/nvme0 /dev/nvme1 /dev/sda /dev/sdb)
-drive_list=( $(sudo blkid | grep -v loop | awk '{if ($0 ~ /\/dev\/sd/) {print substr($0, 1, 9)} \
-if ($0 ~ /\/dev\/nvme/) {print substr($0, 1, 10)} }' | sort -u) )
+
+# Create an array of attached drives
+drive_list=( $(lsblk -d -n -p -o NAME -I 8,259) )
 
 get_status () {
 # Obtains smartctl drive info, health, attributes, error & selftest status then writes to LOG
@@ -25,7 +29,7 @@ get_status () {
         printf '%s\n\n' "********** $drive SMART Status recorded: $(date) **********"
         sudo smartctl -i -HA -l error "$drive"
         printf '%s\n\n\n' "$divider" 
-        } >> "$LOG" 2> /dev/null
+        } >> "$LOG" 2>&1
     done
     
 return 0
@@ -41,10 +45,11 @@ get_summary () {
     fi
 
     {
-    awk '/\/dev\/sd|\/dev\/nvme|Model|Serial|PASSED|Reallocated|Pending|Uncorrectable|Hour|Cycle|Temp|Wear|Unsafe/ {print $0}
+    awk '/\/dev\/sd|\/dev\/nvme|Model|Serial|PASSED|Reallocated|Pending|Uncorrectable|Hour|Cycle|Temp|Wear|Unsafe|Available Spare:|Percentage Used|Data Units Written/ {print $0}
     /LBAs/ {printf "%s%69.2f%s\n", "Total_LBAs_Written:",$10*512/1024/1024/1024/1024, " TiB"}
     /Errors|Error Count:/ {printf "%s\n\n", $0}' "$LOG"
     } >> "$smart_sum"
+
     
     # colorize keywords in summary report
     # Source: https://unix.stackexchange.com/questions/45924/
@@ -56,7 +61,7 @@ return 0
 }
 
 main () {
-# Calls functions that create smartcrl LOG and summary report.
+# Calls functions that create smartctl LOG and summary report.
 
     get_status
     get_summary
