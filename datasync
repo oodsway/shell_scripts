@@ -2,7 +2,7 @@
 
 # Author: Woods Wannamaker
 # Date: 2016-05-03
-# Updated: 2026-11-25
+# Updated: 2026-11-26
 # Purpose: Simulates Data drive rsync synchronization then provides
 #          option to perform synchronization. The following rsync flags are used:
 #
@@ -39,6 +39,9 @@
 #                  and /run/media/woods/Data- mount paths.
 # 2026-11-25 (v3): Added dynamic source drive discovery and username-agnostic
 #                  [^/]+ regex matching for both /media/ and /run/media/ mounts.
+# 2026-11-26 (v4): Added [s] option to the post-simulation prompt to view
+#                  per-drive created, deleted, transferred counts and transfer
+#                  size on demand before deciding to sync or quit.
 #------------------------------------------------------------------------------
 
 # Definitions:
@@ -82,6 +85,19 @@ clean_files() {
     cat "${ark_path}"*"${now}.txt" > "${ark_dir}${now}_sync-log.txt"
     rm -f "${ark_path}"*"${now}.txt"
     printf "%b%s%b\n" "$green" "$sync_msg" "$reset"
+}
+
+print_sim_summary() {
+    # Prints per-drive created, deleted, transferred counts and transfer size from simulation logs
+    printf "\n%b--- Simulation Summary ---%b\n" "$white" "$reset"
+    for drive in "${target_list[@]}"; do
+        local log_progress="${ark_path}$(basename "$drive")_sim_${now}.txt"
+        if [[ -f "$log_progress" ]]; then
+            printf "%b%s:%b\n" "$yellow" "$(basename "$drive")" "$reset"
+            grep -E 'Number of (created|deleted|regular files transferred)|Total transferred file size' "$log_progress" | sed 's/^/  /'
+        fi
+    done
+    echo
 }
 
 sync_control() {
@@ -162,12 +178,15 @@ main() {
         echo
 
         while true; do
-            read -r -p "Enter [YES] to Sync or [q] to Quit: " answer
+            read -r -p "Enter [YES] to Sync, [s] for Summary, or [q] to Quit: " answer
             case "$answer" in
                 "YES")
                     sync_control "sync" "Synchronizing"
                     clean_files
                     break
+                    ;;
+                "s"|"S")
+                    print_sim_summary
                     ;;
                 "q")
                     printf "\n%b%s%b\n\n" "$yellow" "$abort_msg" "$reset"
