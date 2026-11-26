@@ -1,12 +1,13 @@
-#! /usr/bin/env bash
+#!/usr/bin/env bash
 
 # Author: Woods Wannamaker
 # Date: 2016-05-03
-# Purpose: Simulates Data drive rsync synchronization then provides 
-# option to perform synchronization. The following rsync flags are used:
-# 
+# Updated: 2026-11-25
+# Purpose: Simulates Data drive rsync synchronization then provides
+#          option to perform synchronization. The following rsync flags are used:
+#
 #     -n -avhiOu = -n -rlptgoD -vhiOu
-# 
+#
 #         -n = --dry-run perform a trial run with no changes made
 #         -a = -rlptgoD
 #             -r = --recursive recurse into directories
@@ -14,7 +15,7 @@
 #             -p = --perms preserve permissions
 #             -t = --times preserve modification times
 #             -g = --group preserve group
-#             -o = --owmer preserve owner (super-user only)
+#             -o = --owner preserve owner (super-user only)
 #             -D = same as --devices --specials
 #                 --devices preserve device files (super-user only)
 #                 --specials preserve special files
@@ -23,7 +24,7 @@
 #         -i = --itemize-changes
 #         -O = --omit-dir-times
 #         -u = --update skip files that are newer on the receiver
-# 
+#
 # Sources: http://manpages.ubuntu.com/manpages/bionic/man1/rsync.1.html
 #          https://linux.die.net/man/1/rsync
 #          https://stackoverflow.com/questions/4493525/
@@ -31,14 +32,23 @@
 #------------------------------------------------------------------------------
 # Change Log
 # 2019-04-29: clean_files writes directly to ark_dir; all logs are .txt
+# 2026-11-25: Fixed target_list empty check, log globbing, comma parsing in awk,
+#             mid-run unmount handling, space-safe findmnt parsing, and ANSI
+#             color stripping in log files.
+# 2026-11-25 (v2): Updated target drive matching to include both /media/woods/Data-
+#                  and /run/media/woods/Data- mount paths.
+# 2026-11-25 (v3): Added dynamic source drive discovery and username-agnostic
+#                  [^/]+ regex matching for both /media/ and /run/media/ mounts.
 #------------------------------------------------------------------------------
 
 # Definitions:
-source=/media/woods/Data/
-sync_type=( "rsync --dry-run" "rsync " )
-exclude_list=/home/woods/xlists/x-datasync
-ark_path=/home/woods/backup_log-files/
-ark_dir=/home/woods/backup_log-files/completed/
+exclude_list="/home/woods/xlists/x-datasync"
+ark_path="/home/woods/backup_log-files/"
+ark_dir="/home/woods/backup_log-files/completed/"
+
+# Discover source drive (matches /media/<user>/Data or /run/media/<user>/Data)
+source=$(findmnt -rn -o TARGET | grep -E '^(/run)?/media/[^/]+/Data$' | head -n 1)
+[[ -n "$source" ]] && source="${source}/"
 
 # Colors:
 red="\033[0;31m"
@@ -50,162 +60,147 @@ reset="\033[0m"
 # Messages:
 error1="***** Source Drive NOT Mounted! Program terminated with exit code: 1 *****"
 error2="***** Exclusion list not found! Exiting with error code: 2 *****"
-error3="***** Working directory not found! Exiting with error code 3 *****"
-banner1="The following target drives will be compared with the source drive:"
+error3="***** Working directory not found! Exiting with error code: 3 *****"
+error4="***** No target Data- drives mounted! Exiting with error code: 4 *****"
+banner1="The following target drives will be compared with the source drive: "
 sim_msg1="Simulation complete. The following drive(s) need to be synchronized:"
 sim_msg2="Simulation complete. Nothing to synchronize. Log files removed."
 sync_msg="Synchronization complete. Log files have been archived."
 abort_msg="***** Process Aborted by User *****"
 
-clean_files () {
-# Function: combines and archives sync log files.
-    
-    cat "$ark_path"*sync* > "$ark_dir""$now""_sync-log.txt"
-    rm -f "$ark_path"*"$now.txt"
-    echo -e "$green""$sync_msg" "$reset"
-
-return 0
+log_and_print() {
+    # Prints colored output to terminal and plain text to the log file
+    local color="$1"
+    local msg="$2"
+    local logfile="$3"
+    printf "%b%s%b\n" "$color" "$msg" "$reset"
+    printf "%s\n" "$msg" >> "$logfile"
 }
 
-sync_control () {
-# Function: simulates or processes rsync synchronization with any drives that may be mounted
+clean_files() {
+    # Combines and archives sync log files from the current run
+    cat "${ark_path}"*"${now}.txt" > "${ark_dir}${now}_sync-log.txt"
+    rm -f "${ark_path}"*"${now}.txt"
+    printf "%b%s%b\n" "$green" "$sync_msg" "$reset"
+}
 
-    local temp_array=( )
-    local list_len="${#target_list[@]}"
-    
-    # Store a  local copy of target_list in mount_list
-    mount_list=( "${target_list[@]}" )  
-    for i in "${!mount_list[@]}"
-    do
-        target="${mount_list[i]}/"
-        
-        # Build log_filename for log_progress from target path
-        log_filename="$(basename "$target" )_$1_$now.txt"
-        log_progress="$ark_path""${log_filename}"
-        echo "***** $(date -R) *****" > "$log_progress"        
-                
-        # Terminate if source drive not mounted. This is an extra check.              
-        if ! (mountpoint -q "$source")
-        then
-            {
-            printf "\n%b%s%b\n\n"  "$red" "$error1" "$reset"
-            } | tee -a "$log_progress"
-            exit  1
-        # If target drive not mounted, continue but log event.
-        elif ! (mountpoint -q "$target")
-        then
-            {
-            echo -e "$yellow***** Excluded  $target  drive NOT Mounted! *****$reset"
-            printf "\n" 
-            } | tee -a "$log_progress"
-        else
-        
-        ############################# RSYNC BLOCK #############################
-            {
-            echo -e "$green$2 $target with $source $reset"
-            
-            ${sync_type[$3]} -avhiOu --progress --stats --delete \
-            --exclude-from="$exclude_list" "$source" "$target"
-                               
+sync_control() {
+    # Simulates or processes rsync synchronization with mounted target drives
+    local mode="$1"      # "sim" or "sync"
+    local label="$2"     # "Simulating" or "Synchronizing"
+    local dry_run_flag=()
+    [[ "$mode" == "sim" ]] && dry_run_flag=( "--dry-run" )
+
+    local mount_list=( "${target_list[@]}" )
+
+    for i in "${!mount_list[@]}"; do
+        local target="${mount_list[i]}/"
+        local log_filename
+        log_filename="$(basename "$target")_${mode}_${now}.txt"
+        local log_progress="${ark_path}${log_filename}"
+
+        printf "***** %s *****\n" "$(date -R)" > "$log_progress"
+
+        # Terminate if source drive disconnected mid-run
+        if ! mountpoint -q "$source"; then
             printf "\n"
-            } | tee -a "$log_progress"
+            log_and_print "$red" "$error1" "$log_progress"
+            printf "\n"
+            exit 1
+        fi
+
+        # Skip if target drive disconnected mid-run
+        if ! mountpoint -q "$target"; then
+            log_and_print "$yellow" "***** Excluded $target drive NOT Mounted! *****" "$log_progress"
+            printf "\n" | tee -a "$log_progress"
+            continue
+        fi
+
+        ############################# RSYNC BLOCK #############################
+        log_and_print "$green" "$label $target with $source" "$log_progress"
+
+        rsync "${dry_run_flag[@]}" -avhiOu --progress --stats --delete \
+            --exclude-from="$exclude_list" "$source" "$target" | tee -a "$log_progress"
+
+        printf "\n" | tee -a "$log_progress"
         ############################# RSYNC BLOCK #############################
 
-        fi
-        
-        # Examine rsync stats in log_progress for number files created, deleted, and transferred
-        created=$(awk '/Number of created files:/ {print $5}' "$log_progress")
-        deleted=$(awk '/Number of deleted files:/ {print $5}' "$log_progress")       
-        xferred=$(awk '/Number of regular files transferred:/ {print $6}' "$log_progress")
-        
-        # If created, deleted && xferred 0, no sync needed; safely remove the target drive from target_list
-        # Source: https://stackoverflow.com/questions/16860877/remove-an-element-from-a-bash-array
-        if [[ "$created" -eq 0 ]] &&  [[ "$deleted" -eq 0 ]] && [[ "$xferred" -eq 0 ]]
-        then
-            # unset -v option source: http://wiki.bash-hackers.org/commands/builtin/unset
-            # See also Destruction: http://wiki.bash-hackers.org/syntax/arrays?s[]=array
+        # Strip commas so numbers >= 1,000 don't break integer comparison
+        local created deleted xferred
+        created=$(awk '/Number of created files:/ {gsub(/,/, "", $5); print $5}' "$log_progress")
+        deleted=$(awk '/Number of deleted files:/ {gsub(/,/, "", $5); print $5}' "$log_progress")
+        xferred=$(awk '/Number of regular files transferred:/ {gsub(/,/, "", $6); print $6}' "$log_progress")
+
+        if [[ "${created:-0}" -eq 0 && "${deleted:-0}" -eq 0 && "${xferred:-0}" -eq 0 ]]; then
             unset -v 'target_list[i]'
         fi
-
     done
 
-    # Re-index target_list array if greater than zero and shorter than original.
-    if [[ "${#target_list[@]}" -gt 0 ]] && [[ "${#target_list[@]}" -lt "$list_len" ]]
-    then
-        temp_array=( "${target_list[@]}" )
-        unset target_list
-        target_list=( "${temp_array[@]}" )
-        unset temp_array        
-    fi
-    
-return 0
+    # Re-index sparse array cleanly
+    target_list=( "${target_list[@]}" )
 }
 
-main () {
-# Function: controls program flow.
-
+main() {
     clear
-    echo -e "$white""$banner1""$source" "$reset"
-    for i in "${!target_list[@]}"
-    do
-        echo -e "$yellow" "${target_list[i]}" "$reset"
+    printf "%b%s%s%b\n" "$white" "$banner1" "$source" "$reset"
+    for drive in "${target_list[@]}"; do
+        printf "%b %s %b\n" "$yellow" "$drive" "$reset"
     done
     echo
-    
-# sync_control with option 0 == rsync --dry-run (simulate sychronization) 
-    sync_control sim Simulating 0
-    
-    if [[ "${#target_list[@]}" -eq 0 ]]
-    then
-        echo -e "$green""$sim_msg2 $reset"
-        rm -f "$ark_path"*"$now.txt"
+
+    # Run simulation
+    sync_control "sim" "Simulating"
+
+    if [[ "${#target_list[@]}" -eq 0 ]]; then
+        printf "%b%s%b\n" "$green" "$sim_msg2" "$reset"
+        rm -f "${ark_path}"*"${now}.txt"
     else
-        echo -e "$green""$sim_msg1" "$reset"
-        for i in "${!target_list[@]}"
-        do
-            echo -e "$yellow" "${target_list[i]}" "$reset"
+        printf "%b%s%b\n" "$green" "$sim_msg1" "$reset"
+        for drive in "${target_list[@]}"; do
+            printf "%b %s %b\n" "$yellow" "$drive" "$reset"
         done
-        echo        
-        
-        while true
-        do
+        echo
+
+        while true; do
             read -r -p "Enter [YES] to Sync or [q] to Quit: " answer
-            case $answer in
+            case "$answer" in
                 "YES")
-# sync_control with option 1 == rsync (perform sychronization)
-                    sync_control sync Synchronizing 1
-                    clean_files 
+                    sync_control "sync" "Synchronizing"
+                    clean_files
                     break
                     ;;
                 "q")
                     printf "\n%b%s%b\n\n" "$yellow" "$abort_msg" "$reset"
-                    rm -f "$ark_path"*"$now.txt"
+                    rm -f "${ark_path}"*"${now}.txt"
                     break
                     ;;
-                *) echo invalid response;;
+                *)
+                    echo "Invalid response"
+                    ;;
             esac
         done
     fi
-    
-return 0
 }
 
-# Check failure points before start-up.
-if ! (mountpoint -q "$source")
-then
-    printf "\n%b%s%b\n\n"  "$red" "$error1" "$reset"
+# Pre-flight checks
+if [[ -z "$source" ]] || ! mountpoint -q "$source"; then
+    printf "\n%b%s%b\n\n" "$red" "$error1" "$reset"
     exit 1
-elif ! [[ -f "$exclude_list" ]]
-then
+elif [[ ! -f "$exclude_list" ]]; then
     printf "\n%b%s%b\n\n" "$red" "$error2" "$reset"
     exit 2
-elif ! [[ -d "$ark_path" ]] || ! [[ -d "$ark_dir" ]]
-then
+elif [[ ! -d "$ark_path" || ! -d "$ark_dir" ]]; then
     printf "\n%b%s%b\n\n" "$red" "$error3" "$reset"
     exit 3
-else
-    target_list=( $(mount | awk '/\/media\/woods\/Data-/ {print $3}' | sort -u) )
-    now=$(date +%F_%T)
-    main
 fi
 
+# Match all Data-* target drives under /media/<user>/ or /run/media/<user>/
+mapfile -t target_list < <(findmnt -rn -o TARGET | grep -E '^(/run)?/media/[^/]+/Data-' | sort -u)
+
+if [[ "${#target_list[@]}" -eq 0 ]]; then
+    printf "\n%b%s%b\n\n" "$yellow" "$error4" "$reset"
+    exit 4
+fi
+
+now=$(date +%F_%T)
+main
