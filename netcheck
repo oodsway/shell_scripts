@@ -7,10 +7,10 @@
 #
 #------------------------------------------------------------------------------
 # Change Log
-# 2018-01-23: fork of ping_monet, modified based on the following article:
-# https://shellscript.sh
+# 2018-01-23: based on the following article: https://shellscript.sh
 # 2020-11-01: updates to test list
 # 2026-12-12: auto-detect gateway and LAN subnet, label gateway, sort LAN scan
+# 2026-12-12: dynamically calculate CIDR host range with batching and subnet label
 #------------------------------------------------------------------------------
 
 # Definitions
@@ -22,17 +22,19 @@ wan_targets=(
     "1.0.0.3"
 )
 gateway=$(ip route show default | awk '/default/ {print $3; exit}')
-lan_subnet="${gateway%.*}"
+local_cidr=$(ip -4 -o addr show scope global | awk -v src="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "src") {print $(i+1); exit}}')" '$4 ~ "^"src"/" {print $4; exit}')
+max_parallel=256
+min_prefix=20 # Safety cap: prevents scanning huge /16 or /8 subnets (>4,094 hosts)
 
 # Functions
 net_check () {
-    # Function: Performs 1 sec background ping in separate background processes
+    # Function: Performs 1 sec background ping in batched background processes
     # then displays status if ip was reached (or failed when show_fail=true).
-    # Source: https://shellscript.sh
 
     local show_fail="$1"
     shift
     local target
+    local count=0
 
     for target in "$@"; do
         (
@@ -42,10 +44,39 @@ net_check () {
                 printf '%-18s%s\n' "$target" "FAIL"
             fi
         ) &
+
+        ((++count % max_parallel == 0)) && wait
     done
     wait
 
     return 0
+}
+
+get_subnet_hosts () {
+    # Function: Expands a CIDR address (e.g., 192.168.3.8/24) into usable host IPs.
+    local cidr="$1"
+    local ip="${cidr%/*}"
+    local prefix="${cidr#*/}"
+    local o1 o2 o3 o4
+
+    if (( prefix < min_prefix || prefix > 30 )); then
+        return 1
+    fi
+
+    IFS=. read -r o1 o2 o3 o4 <<< "$ip"
+    local ip_int=$(( (o1 << 24) + (o2 << 16) + (o3 << 8) + o4 ))
+    local mask=$(( 0xFFFFFFFF << (32 - prefix) & 0xFFFFFFFF ))
+    local net_int=$(( ip_int & mask ))
+    local bcast_int=$(( net_int | (~mask & 0xFFFFFFFF) ))
+
+    local i
+    for (( i = net_int + 1; i < bcast_int; i++ )); do
+        printf '%d.%d.%d.%d\n' \
+            $(( (i >> 24) & 255 )) \
+            $(( (i >> 16) & 255 )) \
+            $(( (i >> 8) & 255 )) \
+            $(( i & 255 ))
+    done
 }
 
 # Main
@@ -62,8 +93,12 @@ if [[ -n "$gateway" ]]; then
     net_check "true" "${wan_targets[@]}"
     echo
 
-    mapfile -t lan_hosts < <(printf "${lan_subnet}.%d\n" {1..254} | grep -vxF "$gateway")
-    net_check "false" "${lan_hosts[@]}" | sort -t . -k 4 -n
+    if [[ -n "$local_cidr" ]] && mapfile -t lan_hosts < <(get_subnet_hosts "$local_cidr" | grep -vxF "$gateway") && (( ${#lan_hosts[@]} > 0 )); then
+        printf 'LAN scan (%s):\n' "$local_cidr"
+        net_check "false" "${lan_hosts[@]}" | sort -t . -k 1,1n -k 2,2n -k 3,3n -k 4,4n
+    else
+        printf '%-18s%s\n' "LAN scan" "SKIPPED (unsupported subnet: ${local_cidr:-unknown})" >&2
+    fi
 else
     printf '%-18s%s\n' "gateway" "NOT FOUND" >&2
     net_check "true" "${wan_targets[@]}"
