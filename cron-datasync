@@ -3,63 +3,148 @@
 # Author: Woods Wannamaker
 # Date: before 2016-05-22
 # Purpose: rsync simulation of Data drive with mounted backup drives.
-# Report log created in cron hourly.
+# Report log created in cron hourly (or printed to terminal with -t|--terminal).
 
 #------------------------------------------------------------------------------
 # Change Log
 # 2019-05-02: Refactored. Updated rsync flags, variable names.
+# 2026-12-12: Space-safe drive detection, stderr error routing, atomic log update.
+# 2026-12-12: Added -t|--terminal flag for interactive terminal output.
+# 2026-12-12: Moved Definitions block to top and parameterized lockfile paths.
+# 2026-12-12: Added SYNC STATUS SUMMARY header parsed from rsync --stats.
 #------------------------------------------------------------------------------
 
 # Definitions
 source=/media/woods/Data/
 exclude_list=/home/woods/xlists/x-datasync
 sim_log=/home/woods/_data-files-to-sync
+tmp_log="${sim_log}.tmp"
+lock_file=/tmp/cron-datasync.lock
+test_lock_file=/tmp/cron-datasync-test.lock
 error1="***** Source Drive NOT Mounted! Program terminated with exit code: 1 *****"
 error2="***** Exclusion list not found! Exiting...with error code: 2 *****"
 
-if ! (mountpoint -q "$source")
+# Parse command-line arguments
+terminal_mode=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -t|--terminal)
+            terminal_mode=true
+            shift
+            ;;
+        *)
+            printf "Unknown option: %s\nUsage: %s [-t|--terminal]\n" "$1" "$0" >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Prevent overlapping runs (separate lockfile for terminal tests)
+if [[ "$terminal_mode" == true ]]; then
+    exec 9>"$test_lock_file"
+    flock -n 9 || { printf "%s\n" "Terminal test run already in progress." >&2; exit 0; }
+else
+    exec 9>"$lock_file"
+    flock -n 9 || exit 0
+fi
+
+if [[ "$terminal_mode" == false ]]; then
+    trap 'rm -f "$tmp_log"' EXIT
+fi
+
+if ! mountpoint -q "$source"
 then
-    printf "\n%s\n\n" "$error1"
+    if [[ "$terminal_mode" == true ]]; then
+        printf "\n%s\n\n" "$error1" >&2
+    else
+        printf "\n%s\n\n" "$error1" | tee "$sim_log" >&2
+    fi
     exit 1
 elif ! [[ -f "$exclude_list" ]]
 then
-    printf "\n%s\n\n" "$error2"
+    if [[ "$terminal_mode" == true ]]; then
+        printf "\n%s\n\n" "$error2" >&2
+    else
+        printf "\n%s\n\n" "$error2" | tee "$sim_log" >&2
+    fi
     exit 2
 else
-    drive_list=( $(mount | awk '/\/media\/woods\/Data-/ {print $3}' | sort -u) )
-    printf "%s\n\n" "***** $(date -R) *****" > "$sim_log"
+    mapfile -t drive_list < <(findmnt -rn -o TARGET | grep '^/media/woods/Data-' | sort -u)
+    if [[ "$terminal_mode" == true ]]; then
+        printf "%s\n\n" "***** $(date -R) *****"
+    else
+        printf "%s\n\n" "***** $(date -R) *****" > "$tmp_log"
+    fi
 fi
 
 function sync_control () {
 # Simulates & reports synchronization of source drive with target drive in drive_list.
 
-    {
-    
+    if [[ ${#drive_list[@]} -eq 0 ]]; then
+        if [[ "$terminal_mode" == true ]]; then
+            printf "%s\n\n" "***** No target backup drives mounted. *****"
+        else
+            printf "%s\n\n" "***** No target backup drives mounted. *****" >> "$tmp_log"
+            mv -f "$tmp_log" "$sim_log"
+        fi
+        return 0
+    fi
+
+    summary_lines=()
+    detail_output=""
+
     for mount_point in "${drive_list[@]}"; do
     
         target=$mount_point/
         
-        if ! (mountpoint -q "$source"); then
-            printf "\n%s\n\n" "$error1"
+        if ! mountpoint -q "$source"; then
+            if [[ "$terminal_mode" == true ]]; then
+                printf "\n%s\n\n" "$error1" >&2
+            else
+                printf "\n%s\n\n" "$error1" | tee -a "$tmp_log" >&2
+                mv -f "$tmp_log" "$sim_log"
+            fi
             exit 1
-        elif ! (mountpoint -q "$target"); then
-            printf "\n\n%s\n\n" "***** $target Excluded. Drive NOT Mounted! *****"
+        elif ! mountpoint -q "$target"; then
+            summary_lines+=("$target : EXCLUDED (Drive NOT Mounted)")
+            detail_output+=$'\n\n'"***** $target Excluded. Drive NOT Mounted! *****"$'\n\n'
         else
         ############################# RSYNC BLOCK #############################
-        
-            printf "%s\n\n" "Data drive files to sync with $target"
-            
-            rsync -n -avhiOu --progress --stats --delete \
-            --exclude-from="$exclude_list" "$source" "$target"
-            
-            printf "\n\n"
-            
+            if [[ "$terminal_mode" == true ]]; then
+                rsync_out=$(rsync -n -avhiOu --progress --stats --delete \
+                --exclude-from="$exclude_list" "$source" "$target")
+            else
+                rsync_out=$(rsync -n -avhiOu --stats --delete \
+                --exclude-from="$exclude_list" "$source" "$target")
+            fi
+
+            files_xfer=$(awk -F': ' '/Number of (regular )?files transferred:/ {split($2, a, " "); print a[1]}' <<< "$rsync_out")
+            xfer_size=$(awk -F': ' '/Total transferred file size:/ {print $2}' <<< "$rsync_out")
+            files_del=$(awk -F': ' '/Number of deleted files:/ {split($2, a, " "); print a[1]}' <<< "$rsync_out")
+
+            summary_lines+=("$target : ${files_xfer:-0} files to sync (${xfer_size:-0 bytes}) | ${files_del:-0} to delete")
+
+            detail_output+="Data drive files to sync with $target"$'\n\n'
+            detail_output+="$rsync_out"$'\n\n\n'
         ############################# RSYNC BLOCK #############################
         fi
         
     done
-    
-    } >> "$sim_log"
+
+    if [[ "$terminal_mode" == true ]]; then
+        printf "%s\n" "=== SYNC STATUS SUMMARY ==="
+        printf "%s\n" "${summary_lines[@]}"
+        printf "%s\n\n" "==========================="
+        printf "%s" "$detail_output"
+    else
+        {
+            printf "%s\n" "=== SYNC STATUS SUMMARY ==="
+            printf "%s\n" "${summary_lines[@]}"
+            printf "%s\n\n" "==========================="
+            printf "%s" "$detail_output"
+        } >> "$tmp_log"
+        mv -f "$tmp_log" "$sim_log"
+    fi
     
 return 0
 }

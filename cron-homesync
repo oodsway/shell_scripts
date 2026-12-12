@@ -3,29 +3,113 @@
 # Author: Woods Wannamaker
 # Date: 2016-05-20
 # Purpose: Reports home directory files that need to be synch'd. Runs in cron
-# to create an hourly report based on the following one-liner:
-#
+# to create an hourly report (or prints to terminal with -t|--terminal).
 
 #------------------------------------------------------------------------------
 # Change Log
 # 2020-05-04: Updated target.
+# 2026-12-12: Added mount/exclude checks, flock, atomic log update, -t flag,
+#             and SYNC STATUS SUMMARY header.
 #------------------------------------------------------------------------------
 
+# Definitions
 exclude_list=/home/woods/xlists/x-homesync
 source=/home/woods/
 target=/media/woods/Data/home_knix/
+target_mount=/media/woods/Data/
 sim_log=/home/woods/_home-files-to-sync
+tmp_log="${sim_log}.tmp"
+lock_file=/tmp/cron-homesync.lock
+test_lock_file=/tmp/cron-homesync-test.lock
+error1="***** Target Drive NOT Mounted! Program terminated with exit code: 1 *****"
+error2="***** Exclusion list not found! Exiting...with error code: 2 *****"
 
-echo "***** $(date -R) *****" > "$sim_log"
+# Parse command-line arguments
+terminal_mode=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -t|--terminal)
+            terminal_mode=true
+            shift
+            ;;
+        *)
+            printf "Unknown option: %s\nUsage: %s [-t|--terminal]\n" "$1" "$0" >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Prevent overlapping runs (separate lockfile for terminal tests)
+if [[ "$terminal_mode" == true ]]; then
+    exec 9>"$test_lock_file"
+    flock -n 9 || { printf "%s\n" "Terminal test run already in progress." >&2; exit 0; }
+else
+    exec 9>"$lock_file"
+    flock -n 9 || exit 0
+fi
+
+if [[ "$terminal_mode" == false ]]; then
+    trap 'rm -f "$tmp_log"' EXIT
+fi
+
+if ! mountpoint -q "$target_mount"
+then
+    if [[ "$terminal_mode" == true ]]; then
+        printf "\n%s\n\n" "$error1" >&2
+    else
+        printf "\n%s\n\n" "$error1" | tee "$sim_log" >&2
+    fi
+    exit 1
+elif ! [[ -f "$exclude_list" ]]
+then
+    if [[ "$terminal_mode" == true ]]; then
+        printf "\n%s\n\n" "$error2" >&2
+    else
+        printf "\n%s\n\n" "$error2" | tee "$sim_log" >&2
+    fi
+    exit 2
+else
+    if [[ "$terminal_mode" == true ]]; then
+        printf "%s\n\n" "***** $(date -R) *****"
+    else
+        printf "%s\n\n" "***** $(date -R) *****" > "$tmp_log"
+    fi
+fi
 
 main () {
 
-    {
-    echo
-    rsync -n -avhiOu --progress --stats --delete \
-    --exclude-from="$exclude_list" "$source" "$target"
-    } >> "$sim_log"
+    if [[ "$terminal_mode" == true ]]; then
+        rsync_out=$(rsync -n -avhiOu --progress --stats --delete \
+        --exclude-from="$exclude_list" "$source" "$target")
+    else
+        rsync_out=$(rsync -n -avhiOu --stats --delete \
+        --exclude-from="$exclude_list" "$source" "$target")
+    fi
 
+    files_xfer=$(awk -F': ' '/Number of (regular )?files transferred:/ {split($2, a, " "); print a[1]}' <<< "$rsync_out")
+    xfer_size=$(awk -F': ' '/Total transferred file size:/ {print $2}' <<< "$rsync_out")
+    files_del=$(awk -F': ' '/Number of deleted files:/ {split($2, a, " "); print a[1]}' <<< "$rsync_out")
+
+    summary_line="$target : ${files_xfer:-0} files to sync (${xfer_size:-0 bytes}) | ${files_del:-0} to delete"
+
+    if [[ "$terminal_mode" == true ]]; then
+        printf "%s\n" "=== SYNC STATUS SUMMARY ==="
+        printf "%s\n" "$summary_line"
+        printf "%s\n\n" "==========================="
+        printf "%s\n\n" "Home directory files to sync with $target"
+        printf "%s\n\n" "$rsync_out"
+    else
+        {
+            printf "%s\n" "=== SYNC STATUS SUMMARY ==="
+            printf "%s\n" "$summary_line"
+            printf "%s\n\n" "==========================="
+            printf "%s\n\n" "Home directory files to sync with $target"
+            printf "%s\n\n" "$rsync_out"
+        } >> "$tmp_log"
+        mv -f "$tmp_log" "$sim_log"
+    fi
+
+    return 0
 }
 
 main
