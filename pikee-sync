@@ -4,35 +4,58 @@
 # Date: 2024-11-28
 # System: Pi5 running self-hosted Unifi Network Application
 # Purpose: rsync unifi configs (*.unf) from unifi controller to targets
-# Source: https://forums.lawrencesystems.com/
+# Source: https://lawrencesystems.com
 #------------------------------------------------------------------------------
 # Change Log: 2026-10-11 post upgrade to ubuntu server 26.04.1 LTS
 # Use of .local hostnames required. Manual confirmation in ssh required 1x
 # Replaced nc test with timeout test for network sync with knix & pishare.
 # Replaced -avrhiO with -rlptDvrhiO which is handled via samba mount on pikee
 #------------------------------------------------------------------------------
+# Change Log: 2026-12-07 quiet 20-min sudo crontab cleanup
+# Replaced -v, --progress, --stats with quiet -i for 20-min cron runs
+# Used --chown=woods:woods, --chmod=D755,F644, and --no-owner --no-group
+# Configured ssh_cmd to reuse woods's SSH key and known_hosts from root cron
+# Removed trailing 2>/dev/null on pishare rsync so real errors log properly
+#------------------------------------------------------------------------------
+# Change Log: 2026-12-12 style & cron hardening
+# Added flock overlap protection, stderr error routing, and SSH timeouts
+#------------------------------------------------------------------------------
+
+backup_src="/var/lib/unifi/backup/autobackup/"
+ssh_cmd="ssh -i /home/woods/.ssh/id_ed25519 \
+-o UserKnownHostsFile=/home/woods/.ssh/known_hosts \
+-o BatchMode=yes -o ConnectTimeout=3"
+
+# prevent overlapping cron runs
+exec 9>/tmp/pikee-sync.lock
+flock -n 9 || exit 0
 
 push_update()
 {
 
+# abort if source is missing or empty so --delete doesn't wipe backups
+if [[ ! -d "$backup_src" ]] || [[ -z "$(ls -A "$backup_src" 2>/dev/null)" ]]; then
+echo "$(date '+%Y-%m-%d %H:%M:%S') [ERROR] Backup source \
+$backup_src is missing or empty. Aborting sync." >&2
+exit 1
+fi
+
 # sync pikee self-hosted to /media/shared/_unifi_backups (local samba share)
-rsync -rlptDvrhiO --no-perms --delete --progress --stats /var/lib/unifi/backup/autobackup/ \
-/media/shared/_unifi_backups/
+rsync -rltDrhiO --chown=woods:woods --chmod=D755,F644 --delete \
+"$backup_src" /media/shared/_unifi_backups/
 
 # conditional sync to pishare.local/_unifi_backups via ssh
 if timeout 3 bash -c 'cat < /dev/null > /dev/tcp/pishare.local/22' 2>/dev/null; then
-rsync -avrhiO --no-perms --delete --progress --stats /var/lib/unifi/backup/autobackup/ \
--e ssh woods@pishare.local:/media/SDshare/_unifi_backups/ 2>/dev/null
+rsync -rltrhiO --no-owner --no-group --chmod=D755,F644 --delete \
+-e "$ssh_cmd" "$backup_src" woods@pishare.local:/media/SDshare/_unifi_backups/
 fi
 
 # conditional sync to knix.local at /media/woods/Data/_unifi_backups via ssh
 if timeout 3 bash -c 'cat < /dev/null > /dev/tcp/knix.local/22' 2>/dev/null; then
-rsync -avrhiO --no-perms --delete --progress --stats /var/lib/unifi/backup/autobackup/ \
--e ssh woods@knix.local:/media/woods/Data/_unifi_backups/
+rsync -rltrhiO --no-owner --no-group --chmod=D755,F644 --delete \
+-e "$ssh_cmd" "$backup_src" woods@knix.local:/media/woods/Data/_unifi_backups/
 fi
 
 }
 
 push_update
-
-chown woods:woods /media/shared/_unifi_backups/
