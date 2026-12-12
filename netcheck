@@ -11,6 +11,7 @@
 # 2020-11-01: updates to test list
 # 2026-12-12: auto-detect gateway and LAN subnet, label gateway, sort LAN scan
 # 2026-12-12: dynamically calculate CIDR host range with batching and subnet label
+# 2026-12-12: add WAN scan header to match LAN scan output
 #------------------------------------------------------------------------------
 
 # Definitions
@@ -90,6 +91,7 @@ if [[ -n "$gateway" ]]; then
     fi
     echo
 
+    printf 'WAN scan:\n'
     net_check "true" "${wan_targets[@]}"
     echo
 
@@ -101,6 +103,7 @@ if [[ -n "$gateway" ]]; then
     fi
 else
     printf '%-18s%s\n' "gateway" "NOT FOUND" >&2
+    printf 'WAN scan:\n'
     net_check "true" "${wan_targets[@]}"
     exit 1
 fi
