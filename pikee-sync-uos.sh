@@ -1,7 +1,36 @@
 #!/usr/bin/env bash
-
-# Sync UniFi OS Server (.unifi) backups to local Samba share and remote SSH hosts
-# Requires root privileges (run via sudo crontab) to read /home/uosserver/.local/...
+# ==============================================================================
+# Script Name : pikee-sync-uos.sh
+# Description : Syncs UniFi OS Server (.unifi) local backups from the rootless
+#               Podman container volume to a local Samba share and remote SSH
+#               hosts. Files are first staged flat into a temporary directory
+#               (stripping timestamp subdirectories) before syncing.
+# Author      : woods
+# Date        : 2026-12-23
+#
+# Destinations:
+#   1. Local Samba Share : /media/shared/_unifi_backups/
+#   2. Remote SSH Host 1 : woods@pishare.local:/media/SDshare/_unifi_backups/
+#   3. Remote SSH Host 2 : woods@knix.local:/media/woods/Data/_unifi_backups/
+#
+# Requirements:
+#   - Must run with root privileges (e.g., via sudo crontab) to read
+#     /home/uosserver/.local/... container storage volumes.
+#   - Passwordless SSH key access configured at /home/woods/.ssh/id_ed25519
+#     with known hosts at /home/woods/.ssh/known_hosts.
+#
+# Behavior & Safety:
+#   - Uses flock (/tmp/pikee-sync-uos.lock) to prevent overlapping cron runs.
+#   - Aborts with exit code 1 if backup_src is missing or contains no .unifi
+#     files (protects destinations from accidental --delete wipe).
+#   - Automatically removes the temporary staging folder on function exit.
+#   - Checks TCP port 22 availability (3s timeout) before attempting SSH syncs.
+#   - Normalizes ownership (woods:woods) and permissions (D755, F644).
+#
+# Usage / Cron Example:
+#   sudo ./pikee-sync-uos.sh
+#   19,39,59 * * * * /path/to/pikee-sync-uos.sh >> /home/woods/pikee-sync.log 2>&1
+# ==============================================================================
 
 set -euo pipefail
 
