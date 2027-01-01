@@ -6,7 +6,7 @@
 #               hosts. Files are first staged flat into a temporary directory
 #               (stripping timestamp subdirectories) before syncing.
 # Author      : woods
-# Date        : 2026-12-23
+# Date        : 2027-01-01
 #
 # Destinations:
 #   1. Local Samba Share : /media/shared/_unifi_backups/
@@ -26,10 +26,11 @@
 #   - Automatically removes the temporary staging folder on function exit.
 #   - Checks TCP port 22 availability (3s timeout) before attempting SSH syncs.
 #   - Normalizes ownership (woods:woods) and permissions (D755, F644).
+#   - Logs a timestamped divider header at the start of each run.
 #
 # Usage / Cron Example:
 #   sudo ./pikee-sync-uos.sh
-#   19,39,59 * * * * /path/to/pikee-sync-uos.sh >> /home/woods/pikee-sync.log 2>&1
+#   19,39,59 * * * * /bin/bash /home/woods/bin/pikee-sync-uos.sh >> /home/woods/pikee-sync.log 2>&1
 # ==============================================================================
 
 set -euo pipefail
@@ -47,6 +48,8 @@ ssh_cmd="ssh -i /home/woods/.ssh/id_ed25519 \
 
 push_update()
 {
+    printf "\n\n========================================\n%s\n========================================\n" "$(date)"
+
     # Guardrail: Abort if source directory is missing or has no .unifi files
     if [ ! -d "$backup_src" ] || [ -z "$(find "$backup_src" -maxdepth 2 -name '*.unifi' 2>/dev/null)" ]; then
         echo "Backup source $backup_src is missing or has no .unifi files. Aborting sync." >&2
